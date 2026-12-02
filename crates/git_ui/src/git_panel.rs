@@ -5297,18 +5297,7 @@ impl GitPanel {
 
         telemetry::event!("Git Pushed");
 
-        let options = if force_push {
-            Some(PushOptions::Force)
-        } else {
-            match branch.upstream {
-                Some(Upstream {
-                    tracking: UpstreamTracking::Gone,
-                    ..
-                })
-                | None => Some(PushOptions::SetUpstream),
-                _ => None,
-            }
-        };
+        let (remote_branch_name, options) = push_target(&branch, force_push);
         let remote = self.get_remote(select_remote, true, window, cx);
 
         cx.spawn_in(window, async move |this, cx| {
@@ -5344,14 +5333,7 @@ impl GitPanel {
             let push = repo.update(cx, |repo, cx| {
                 repo.push(
                     branch.name().to_owned().into(),
-                    branch
-                        .upstream
-                        .as_ref()
-                        .filter(|u| matches!(u.tracking, UpstreamTracking::Tracked(_)))
-                        .and_then(|u| u.branch_name())
-                        .unwrap_or_else(|| branch.name())
-                        .to_owned()
-                        .into(),
+                    remote_branch_name,
                     remote.name.clone(),
                     options,
                     askpass_delegate,
@@ -10917,6 +10899,28 @@ impl Component for PanelRepoFooter {
 
 pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool {
     max_length > 0 && title.chars().count() > max_length
+}
+
+/// Only an upstream with the same name as the local branch is used as the push
+/// destination, matching git's default `push.default=simple`. A branch created
+/// from `origin/main` tracks `origin/main`, and pushing it there would overwrite
+/// `main` with the branch's commits.
+fn push_target(branch: &Branch, force_push: bool) -> (SharedString, Option<PushOptions>) {
+    let tracked_upstream_name = branch
+        .upstream
+        .as_ref()
+        .filter(|upstream| matches!(upstream.tracking, UpstreamTracking::Tracked(_)))
+        .and_then(|upstream| upstream.branch_name());
+    let upstream_matches_branch = tracked_upstream_name == Some(branch.name());
+
+    let options = if force_push {
+        Some(PushOptions::Force)
+    } else if upstream_matches_branch {
+        None
+    } else {
+        Some(PushOptions::SetUpstream)
+    };
+    (branch.name().to_owned().into(), options)
 }
 
 #[cfg(test)]
@@ -19183,5 +19187,74 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(created_toasts.get(), 1);
+    }
+
+    fn branch_with_upstream(name: &str, upstream: Option<(&str, UpstreamTracking)>) -> Branch {
+        Branch {
+            is_head: true,
+            ref_name: format!("refs/heads/{name}").into(),
+            upstream: upstream.map(|(upstream_ref, tracking)| Upstream {
+                ref_name: upstream_ref.to_owned().into(),
+                tracking,
+            }),
+            most_recent_commit: None,
+        }
+    }
+
+    fn tracked() -> UpstreamTracking {
+        UpstreamTracking::Tracked(UpstreamTrackingStatus {
+            ahead: 1,
+            behind: 0,
+        })
+    }
+
+    #[test]
+    fn test_push_target_uses_upstream_with_same_name() {
+        let branch =
+            branch_with_upstream("feature", Some(("refs/remotes/origin/feature", tracked())));
+        assert_eq!(
+            push_target(&branch, false),
+            (SharedString::from("feature"), None)
+        );
+    }
+
+    #[test]
+    fn test_push_target_ignores_upstream_with_different_name() {
+        let branch = branch_with_upstream("feature", Some(("refs/remotes/origin/main", tracked())));
+        assert_eq!(
+            push_target(&branch, false),
+            (
+                SharedString::from("feature"),
+                Some(PushOptions::SetUpstream)
+            )
+        );
+        assert_eq!(
+            push_target(&branch, true),
+            (SharedString::from("feature"), Some(PushOptions::Force))
+        );
+    }
+
+    #[test]
+    fn test_push_target_sets_upstream_when_missing_or_gone() {
+        let without_upstream = branch_with_upstream("feature", None);
+        assert_eq!(
+            push_target(&without_upstream, false),
+            (
+                SharedString::from("feature"),
+                Some(PushOptions::SetUpstream)
+            )
+        );
+
+        let with_gone_upstream = branch_with_upstream(
+            "feature",
+            Some(("refs/remotes/origin/feature", UpstreamTracking::Gone)),
+        );
+        assert_eq!(
+            push_target(&with_gone_upstream, false),
+            (
+                SharedString::from("feature"),
+                Some(PushOptions::SetUpstream)
+            )
+        );
     }
 }
